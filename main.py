@@ -4,30 +4,24 @@ Battery → Discord webhook reporter.
 
 Usage:
     python battery_webhook.py <discord_webhook_url>
-
-Behavior:
-  * Sends a status message immediately on startup.
-  * While running on battery power: sends a status message every minute.
-  * While plugged in: stays silent, EXCEPT when the battery transitions
-    from <95% to >=95% (i.e. "charged to >95%")
 """
 
 import sys
 import time
+import random
 
 import psutil
 import requests
 
-INTERVAL = 60          # seconds between polls
+INTERVAL_DISCHARGING = 60
+INTERVAL_CHARGING = 3600
+
+DYING_THRESHOLD = 10
 CRITICAL_THRESHOLD = 20
 CHARGE_THRESHOLD = 95
 
 
-# --------------------------------------------------------------------------- #
-# Battery helpers
-# --------------------------------------------------------------------------- #
 def get_battery():
-    """Return the battery namedtuple, or None if no battery is available."""
     try:
         return psutil.sensors_battery()
     except Exception as e:
@@ -37,13 +31,13 @@ def get_battery():
 
 def format_status(bat):
     if bat is None:
-        return "[!!] **No battery detected** (or battery info is unavailable on this system)."
+        return "[??] **No battery detected** (or battery info is unavailable on this system)."
 
-    state = "[OK] Plugged in / charging" if bat.power_plugged else "[!!] Battery critical" if bat.percent < CRITICAL_THRESHOLD else "[--] Running on battery"
+    state = "[OK] Plugged in / charging" if bat.power_plugged else "[XX] Shut down imminent" if bat.percent < DYING_THRESHOLD else "[!!] Battery critical" if bat.percent < CRITICAL_THRESHOLD else "[--] Running on battery"
 
     secs = bat.secsleft
     if secs == getattr(psutil, "POWER_TIME_UNLIMITED", -2):
-        timeleft = "unlimited (plugged in)"
+        timeleft = "somewhere between 10 years and 100 trillion years"
     elif secs is None or secs < 0:
         timeleft = "unknown"
     else:
@@ -57,9 +51,6 @@ def format_status(bat):
     )
 
 
-# --------------------------------------------------------------------------- #
-# Webhook
-# --------------------------------------------------------------------------- #
 def send(webhook_url, content):
     try:
         r = requests.post(webhook_url, json={"content": content}, timeout=10)
@@ -69,9 +60,6 @@ def send(webhook_url, content):
         print(f"[error] failed to send webhook: {e}", file=sys.stderr)
 
 
-# --------------------------------------------------------------------------- #
-# Main
-# --------------------------------------------------------------------------- #
 def main():
     if len(sys.argv) < 2:
         print("Usage: python battery_webhook.py <discord_webhook_url>", file=sys.stderr)
@@ -79,17 +67,12 @@ def main():
 
     webhook_url = sys.argv[1]
 
-    # --- startup message ---------------------------------------------------
     bat = get_battery()
     send(webhook_url, "**Battery Monitor started**\n" + format_status(bat))
 
-    # Track whether we were already above the threshold, so the ">95%"
-    # notification fires only on a transition.
     was_above = bat is not None and bat.percent >= CHARGE_THRESHOLD
 
-    # --- main loop ---------------------------------------------------------
     while True:
-        time.sleep(INTERVAL)
 
         bat = get_battery()
         if bat is None:
@@ -104,7 +87,10 @@ def main():
         if on_battery:
             send_it = True
             reason = "Periodic update (on battery)"
-        elif above and not was_above:
+        elif not above:
+            send_it = True
+            reason = "Periodic update (charging)"
+        elif not was_above:
             send_it = True
             reason = f"Battery charged above {CHARGE_THRESHOLD}%"
 
@@ -112,6 +98,11 @@ def main():
             send(webhook_url, f"**{reason}**\n" + format_status(bat))
 
         was_above = above
+
+        if on_battery:
+            time.sleep(INTERVAL_DISCHARGING)
+        else:
+            time.sleep(INTERVAL_CHARGING)
 
 
 if __name__ == "__main__":
